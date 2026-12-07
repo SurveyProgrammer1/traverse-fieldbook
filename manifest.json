@@ -1,7 +1,7 @@
 {
   "name": "Traverse Field Book",
   "short_name": "FieldBook",
-  "description": "Survey Traverse Field Notes",
+  "description": "Survey Traverse Field Notes with Interleaved Atmospherics",
   "start_url": "./index.html",
   "scope": "./",
   "display": "standalone",

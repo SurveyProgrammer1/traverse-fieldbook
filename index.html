@@ -8,11 +8,8 @@
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
   <link rel="manifest" href="manifest.json">
   <title>Traverse Field Book</title>
-  <!-- Tailwind CSS via CDN -->
   <script src="https://cdn.tailwindcss.com"></script>
-  <!-- Lucide Icons -->
   <script src="https://unpkg.com/lucide@latest"></script>
-  <!-- jsPDF & AutoTable -->
   <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
   <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf-autotable/3.5.28/jspdf.plugin.autotable.min.js"></script>
   <style>
@@ -47,7 +44,7 @@
       </div>
     </div>
     <div class="flex items-center gap-1">
-      <button onclick="openSettingsModal()" class="p-2 text-slate-400 hover:text-white rounded-lg active:bg-slate-800 transition" title="Settings & Recipient Email">
+      <button onclick="openSettingsModal()" class="p-2 text-slate-400 hover:text-white rounded-lg active:bg-slate-800 transition" title="Settings">
         <i data-lucide="settings" class="w-5 h-5"></i>
       </button>
     </div>
@@ -55,21 +52,19 @@
 
   <!-- Main Container -->
   <main id="app-container" class="flex-1 p-3 pb-24 max-w-2xl w-full mx-auto overflow-y-auto">
-    <!-- Views will be dynamically injected here -->
+    <!-- Views dynamically injected -->
   </main>
 
-  <!-- Global Modals & Popups -->
+  <!-- Global Modal Container -->
   <div id="modal-container"></div>
 
   <script>
-    // --- State & Storage ---
-    const DB_KEY = 'survey_traverse_fieldbook_v3';
+    const DB_KEY = 'survey_traverse_fieldbook_v4';
     let db = {
       settings: {
         surveyorName: '',
         company: '',
         defaultEmail: '',
-        defaultPrismHt: '1.600',
         units: 'm'
       },
       jobs: []
@@ -81,9 +76,9 @@
         if (raw) {
           db = JSON.parse(raw);
         } else {
-          // Check if user had previous v1 data and migrate
-          const v1 = localStorage.getItem('survey_traverse_fieldbook_v1');
-          if (v1) db = JSON.parse(v1);
+          // Attempt migration from v3 or earlier
+          const v3 = localStorage.getItem('survey_traverse_fieldbook_v3') || localStorage.getItem('survey_traverse_fieldbook_v1');
+          if (v3) db = JSON.parse(v3);
         }
       } catch (e) {
         console.error('Storage error', e);
@@ -94,11 +89,11 @@
       try {
         localStorage.setItem(DB_KEY, JSON.stringify(db));
       } catch (e) {
-        console.error('Failed to save to localStorage', e);
+        console.error('Save error', e);
       }
     }
 
-    let currentView = 'jobs'; // 'jobs', 'sessions', 'setups'
+    let currentView = 'jobs';
     let activeJobId = null;
     let activeSessionId = null;
 
@@ -223,8 +218,7 @@
             id: 'sess_' + Date.now(),
             date: new Date().toISOString().split('T')[0],
             weather: 'Fine / Clear',
-            atmospherics: { temp: '', press: '' },
-            setups: []
+            items: [] // Can contain { type: 'setup', ... } OR { type: 'atmo', temp, press, time }
           }
         ]
       };
@@ -263,21 +257,24 @@
         </div>
         <h3 class="text-xs font-bold uppercase tracking-wider text-slate-400 mb-2">Daily Field Sessions</h3>
         <div class="space-y-3">
-          ${job.sessions.map(s => `
+          ${job.sessions.map(s => {
+            const items = s.items || s.setups || [];
+            const setupCount = items.filter(x => !x.type || x.type === 'setup').length;
+            return `
             <div onclick="selectSession('${s.id}')" class="bg-slate-900 hover:bg-slate-850 active:scale-[0.99] border border-slate-800 rounded-xl p-4 cursor-pointer transition shadow">
               <div class="flex items-center justify-between">
                 <div>
                   <h4 class="font-bold text-white text-base flex items-center gap-2">
                     <i data-lucide="calendar" class="w-4 h-4 text-emerald-400"></i> ${s.date}
                   </h4>
-                  <p class="text-xs text-slate-400 mt-1">Setups: ${s.setups.length} · Atmo: ${s.atmospherics?.temp ? s.atmospherics.temp + '°C / ' + s.atmospherics.press + ' hPa' : 'Not set'}</p>
+                  <p class="text-xs text-slate-400 mt-1">Setups: ${setupCount} Logged</p>
                 </div>
                 <div class="flex items-center gap-2">
                   <span class="text-xs text-emerald-400 font-medium">Open &rarr;</span>
                 </div>
               </div>
-            </div>
-          `).join('')}
+            </div>`;
+          }).join('')}
         </div>
       `;
     }
@@ -296,145 +293,175 @@
         id: 'sess_' + Date.now(),
         date: today,
         weather: 'Fine / Clear',
-        atmospherics: { temp: '', press: '' },
-        setups: []
+        items: []
       };
       job.sessions.unshift(newSess);
       saveDB();
       selectSession(newSess.id);
     }
 
-    // --- SETUPS VIEW (TRAVERSE ENGINE) ---
+    // Helper: Normalize session items (handles backwards compatibility if data had .setups)
+    function getSessionItems(session) {
+      if (!session.items && session.setups) {
+        session.items = session.setups.map(s => ({ ...s, type: 'setup' }));
+      }
+      if (!session.items) session.items = [];
+      return session.items;
+    }
+
+    // --- SETUPS VIEW (TRAVERSE ENGINE & INTERLEAVED ATMOSPHERICS) ---
     function renderSetupsView(container, job, session) {
       if (!job || !session) return (currentView = 'jobs', renderApp());
 
-      const lastSetup = session.setups[session.setups.length - 1];
-      const atmoSet = Boolean(session.atmospherics?.temp || session.atmospherics?.press);
+      const items = getSessionItems(session);
+      const setupsOnly = items.filter(i => i.type !== 'atmo');
+      const lastSetup = setupsOnly[setupsOnly.length - 1];
 
       container.innerHTML = `
-        <!-- Top Navigation & Action Row -->
+        <!-- Top Navigation -->
         <div class="flex items-center justify-between mb-3">
           <button onclick="currentView='sessions'; renderApp();" class="text-slate-400 hover:text-white flex items-center gap-1 text-xs font-semibold">
             <i data-lucide="chevron-left" class="w-4 h-4"></i> Sessions
           </button>
-          <div class="flex items-center gap-2">
-            <button onclick="exportAndEmailPDF()" class="bg-indigo-600 hover:bg-indigo-500 text-white text-xs px-3 py-1.5 rounded-lg font-semibold flex items-center gap-1 shadow">
-              <i data-lucide="mail" class="w-3.5 h-3.5"></i> Export & Email
-            </button>
-          </div>
-        </div>
-
-        <!-- Prominent Atmospherics Bar (Between Legs) -->
-        <div class="bg-slate-900 border ${atmoSet ? 'border-sky-500/40 bg-sky-950/20' : 'border-amber-500/30'} rounded-xl p-3 mb-3 flex items-center justify-between">
-          <div class="flex items-center gap-2">
-            <div class="w-7 h-7 rounded-lg ${atmoSet ? 'bg-sky-500/20 text-sky-400' : 'bg-amber-500/20 text-amber-400'} flex items-center justify-center">
-              <i data-lucide="cloud-sun" class="w-4 h-4"></i>
-            </div>
-            <div>
-              <div class="text-[10px] uppercase font-bold text-slate-400 tracking-wider">Field Atmospherics</div>
-              <div class="text-xs font-mono font-bold ${atmoSet ? 'text-sky-300' : 'text-slate-400'}">
-                ${atmoSet ? `${session.atmospherics.temp}°C · ${session.atmospherics.press} hPa` : 'Not logged yet (Tap to record)'}
-              </div>
-            </div>
-          </div>
-          <button onclick="openAtmoModal()" class="bg-slate-800 hover:bg-slate-700 active:bg-slate-850 text-white text-xs font-semibold px-2.5 py-1.5 rounded-lg border border-slate-700 flex items-center gap-1 shadow">
-            <i data-lucide="thermometer" class="w-3.5 h-3.5 text-sky-400"></i> ${atmoSet ? 'Update' : 'Log Atmo'}
+          <button onclick="exportAndEmailPDF()" class="bg-indigo-600 hover:bg-indigo-500 text-white text-xs px-3 py-1.5 rounded-lg font-semibold flex items-center gap-1 shadow">
+            <i data-lucide="mail" class="w-3.5 h-3.5"></i> Export & Email PDF
           </button>
         </div>
 
-        <!-- Job & Date Bar -->
-        <div class="bg-slate-900 border border-slate-800 rounded-xl px-3 py-2.5 mb-3 flex items-center justify-between text-xs">
+        <!-- Session Title Strip -->
+        <div class="bg-slate-900 border border-slate-800 rounded-xl px-3.5 py-2.5 mb-3 flex items-center justify-between text-xs">
           <div>
             <span class="font-bold text-white text-sm font-mono">${escapeHtml(job.jobNo)}</span>
             <span class="text-slate-400 ml-2">${session.date}</span>
           </div>
-          <span class="text-slate-400 font-mono">${session.setups.length} Setups</span>
+          <span class="text-slate-400 font-mono">${setupsOnly.length} Setups</span>
         </div>
 
-        <!-- Main Add Setup Action -->
-        <div class="mb-4">
-          <button onclick="openSetupModal()" class="w-full bg-emerald-600 hover:bg-emerald-500 active:bg-emerald-700 text-white py-3.5 px-4 rounded-xl font-bold flex items-center justify-center gap-2 shadow-lg shadow-emerald-950/50 text-base transition">
-            <i data-lucide="plus-circle" class="w-5 h-5"></i> Add Traverse Setup
+        <!-- Primary Action Buttons (Setup + In-Between Atmo Check) -->
+        <div class="grid grid-cols-3 gap-2 mb-4">
+          <button onclick="openSetupModal()" class="col-span-2 bg-emerald-600 hover:bg-emerald-500 active:bg-emerald-700 text-white py-3 px-3 rounded-xl font-bold flex items-center justify-center gap-2 shadow-lg shadow-emerald-950/50 text-sm">
+            <i data-lucide="plus-circle" class="w-5 h-5"></i> Add Setup
           </button>
-          ${lastSetup ? `
-            <div class="mt-2 text-center text-xs text-slate-400">
-              Next Leapfrog: <span class="text-emerald-400 font-mono font-semibold">Stn ${lastSetup.fsStation}</span> (ih: ${lastSetup.fsHeight || '?'}) &bull; BS: <span class="text-amber-400 font-mono font-semibold">Stn ${lastSetup.occStation}</span> (ht: ${lastSetup.instHeight})
-            </div>
-          ` : ''}
+          <button onclick="openInterleavedAtmoModal()" class="col-span-1 bg-sky-950/80 hover:bg-sky-900/80 border border-sky-600/50 text-sky-300 py-3 px-2 rounded-xl font-semibold flex flex-col items-center justify-center shadow text-xs">
+            <div class="flex items-center gap-1 font-bold"><i data-lucide="thermometer" class="w-3.5 h-3.5"></i> + Atmo Check</div>
+            <span class="text-[10px] text-sky-400/80">Insert between legs</span>
+          </button>
         </div>
 
-        <!-- Setups List -->
+        ${lastSetup ? `
+          <div class="text-center text-xs text-slate-400 mb-3 bg-slate-900/60 py-1.5 px-2 rounded-lg border border-slate-800">
+            Next Leapfrog: <span class="text-emerald-400 font-mono font-semibold">Stn ${lastSetup.fsStation}</span> (ih: ${lastSetup.fsHeight || '?'}) &bull; BS: <span class="text-amber-400 font-mono font-semibold">Stn ${lastSetup.occStation}</span> (ht: ${lastSetup.instHeight})
+          </div>
+        ` : ''}
+
+        <!-- Field Items Timeline (Setups & Interleaved Atmospherics) -->
         <div class="space-y-3">
-          ${session.setups.length === 0 ? `
+          ${items.length === 0 ? `
             <div class="bg-slate-900/50 border border-dashed border-slate-800 rounded-xl p-8 text-center">
               <i data-lucide="navigation" class="w-8 h-8 text-slate-600 mx-auto mb-2"></i>
               <p class="text-slate-300 font-medium text-sm">No Traverse Setups Yet</p>
-              <p class="text-xs text-slate-500 mt-1">Tap "+ Add Traverse Setup" above to start logging.</p>
+              <p class="text-xs text-slate-500 mt-1">Tap "+ Add Setup" to start recording your traverse run.</p>
             </div>
-          ` : session.setups.map((st, idx) => `
-            <div class="bg-slate-900 border border-slate-800 rounded-xl p-3.5 shadow">
-              <div class="flex items-center justify-between pb-2 border-b border-slate-800">
-                <div class="flex items-center gap-2">
-                  <span class="w-6 h-6 rounded-full bg-slate-800 text-slate-300 text-xs font-bold flex items-center justify-center font-mono">#${idx + 1}</span>
-                  <span class="font-bold text-white font-mono text-base">OCC: ${escapeHtml(st.occStation)}</span>
-                  <span class="text-xs text-emerald-400 font-mono bg-emerald-950/60 border border-emerald-800 px-1.5 py-0.5 rounded">ih: ${st.instHeight}m</span>
-                </div>
-                <div class="flex items-center gap-1">
-                  <button onclick="editSetup(${idx})" class="p-1 text-slate-400 hover:text-white"><i data-lucide="pencil" class="w-4 h-4"></i></button>
-                  <button onclick="deleteSetup(${idx})" class="p-1 text-slate-500 hover:text-rose-400"><i data-lucide="trash-2" class="w-4 h-4"></i></button>
-                </div>
-              </div>
-
-              <!-- Legs Grid -->
-              <div class="grid grid-cols-2 gap-2 mt-2.5 text-xs">
-                <!-- Backsight -->
-                <div class="bg-slate-950/60 border border-slate-850 p-2.5 rounded-lg">
-                  <div class="text-[10px] uppercase font-bold text-amber-400 tracking-wider">Backsight (BS)</div>
-                  <div class="flex items-baseline justify-between mt-1">
-                    <span class="font-mono font-bold text-white text-sm">Stn: ${escapeHtml(st.bsStation)}</span>
-                    <span class="font-mono text-slate-400">ht: ${st.bsHeight}m</span>
+          ` : items.map((item, idx) => {
+            if (item.type === 'atmo') {
+              // INTERLEAVED ATMOSPHERIC RECORD CARD
+              return `
+                <div class="bg-sky-950/40 border border-sky-800/60 rounded-xl p-2.5 flex items-center justify-between shadow-xs">
+                  <div class="flex items-center gap-2.5">
+                    <div class="w-7 h-7 rounded-lg bg-sky-500/20 text-sky-400 flex items-center justify-center">
+                      <i data-lucide="cloud-sun" class="w-4 h-4"></i>
+                    </div>
+                    <div>
+                      <div class="text-[10px] uppercase font-bold text-sky-400 tracking-wider">Atmospheric Check (Between Legs)</div>
+                      <div class="text-xs font-mono font-bold text-white">
+                        ${item.temp}°C &nbsp;|&nbsp; ${item.press} hPa
+                        <span class="text-slate-400 font-normal ml-1">(${item.time || ''})</span>
+                      </div>
+                    </div>
                   </div>
+                  <button onclick="deleteItem(${idx})" class="p-1 text-slate-500 hover:text-rose-400">
+                    <i data-lucide="x" class="w-4 h-4"></i>
+                  </button>
                 </div>
-                <!-- Foresight -->
-                <div class="bg-slate-950/60 border border-slate-850 p-2.5 rounded-lg">
-                  <div class="text-[10px] uppercase font-bold text-cyan-400 tracking-wider">Foresight (FS)</div>
-                  <div class="flex items-baseline justify-between mt-1">
-                    <span class="font-mono font-bold text-white text-sm">Stn: ${escapeHtml(st.fsStation)}</span>
-                    <span class="font-mono text-slate-400">ht: ${st.fsHeight}m</span>
+              `;
+            } else {
+              // STANDARD TRAVERSE SETUP CARD
+              const setupIndex = setupsOnly.indexOf(item) + 1;
+              return `
+                <div class="bg-slate-900 border border-slate-800 rounded-xl p-3.5 shadow">
+                  <div class="flex items-center justify-between pb-2 border-b border-slate-800">
+                    <div class="flex items-center gap-2">
+                      <span class="w-6 h-6 rounded-full bg-slate-800 text-slate-300 text-xs font-bold flex items-center justify-center font-mono">#${setupIndex}</span>
+                      <span class="font-bold text-white font-mono text-base">OCC: ${escapeHtml(item.occStation)}</span>
+                      <span class="text-xs text-emerald-400 font-mono bg-emerald-950/60 border border-emerald-800 px-1.5 py-0.5 rounded">ih: ${item.instHeight}m</span>
+                    </div>
+                    <div class="flex items-center gap-1">
+                      <button onclick="editSetup(${idx})" class="p-1 text-slate-400 hover:text-white"><i data-lucide="pencil" class="w-4 h-4"></i></button>
+                      <button onclick="deleteItem(${idx})" class="p-1 text-slate-500 hover:text-rose-400"><i data-lucide="trash-2" class="w-4 h-4"></i></button>
+                    </div>
                   </div>
-                </div>
-              </div>
 
-              ${st.note ? `
-                <div class="mt-2 text-xs text-slate-300 bg-slate-950/30 p-2 rounded border border-slate-850/50">
-                  <span class="text-slate-500 font-semibold mr-1">Note:</span>${escapeHtml(st.note)}
-                </div>
-              ` : ''}
+                  <!-- BS and FS Details -->
+                  <div class="grid grid-cols-2 gap-2 mt-2.5 text-xs">
+                    <div class="bg-slate-950/60 border border-slate-850 p-2.5 rounded-lg">
+                      <div class="text-[10px] uppercase font-bold text-amber-400 tracking-wider">Backsight (BS)</div>
+                      <div class="flex items-baseline justify-between mt-1">
+                        <span class="font-mono font-bold text-white text-sm">Stn: ${escapeHtml(item.bsStation)}</span>
+                        <span class="font-mono text-slate-400">ht: ${item.bsHeight}m</span>
+                      </div>
+                    </div>
+                    <div class="bg-slate-950/60 border border-slate-850 p-2.5 rounded-lg">
+                      <div class="text-[10px] uppercase font-bold text-cyan-400 tracking-wider">Foresight (FS)</div>
+                      <div class="flex items-baseline justify-between mt-1">
+                        <span class="font-mono font-bold text-white text-sm">Stn: ${escapeHtml(item.fsStation)}</span>
+                        <span class="font-mono text-slate-400">ht: ${item.fsHeight}m</span>
+                      </div>
+                    </div>
+                  </div>
 
-              ${(st.photos && st.photos.length > 0) ? `
-                <div class="flex items-center gap-2 mt-2 overflow-x-auto py-1">
-                  ${st.photos.map(p => `
-                    <img src="${p}" class="w-14 h-14 object-cover rounded-lg border border-slate-700 flex-shrink-0" onclick="previewImage('${p}')">
-                  `).join('')}
+                  <!-- Per-Setup Atmospherics (if recorded directly on setup) -->
+                  ${(item.atmoTemp || item.atmoPress) ? `
+                    <div class="mt-2 text-[11px] text-sky-300 font-mono bg-sky-950/30 border border-sky-850/50 px-2 py-1 rounded flex items-center gap-1.5">
+                      <i data-lucide="thermometer" class="w-3.5 h-3.5 text-sky-400"></i>
+                      <span>Setup Atmo: ${item.atmoTemp ? item.atmoTemp + '°C' : ''} ${item.atmoPress ? ' / ' + item.atmoPress + ' hPa' : ''}</span>
+                    </div>
+                  ` : ''}
+
+                  ${item.note ? `
+                    <div class="mt-2 text-xs text-slate-300 bg-slate-950/30 p-2 rounded border border-slate-850/50">
+                      <span class="text-slate-500 font-semibold mr-1">Note:</span>${escapeHtml(item.note)}
+                    </div>
+                  ` : ''}
+
+                  ${(item.photos && item.photos.length > 0) ? `
+                    <div class="flex items-center gap-2 mt-2 overflow-x-auto py-1">
+                      ${item.photos.map(p => `
+                        <img src="${p}" class="w-14 h-14 object-cover rounded-lg border border-slate-700 flex-shrink-0" onclick="previewImage('${p}')">
+                      `).join('')}
+                    </div>
+                  ` : ''}
                 </div>
-              ` : ''}
-            </div>
-          `).join('')}
+              `;
+            }
+          }).join('')}
         </div>
       `;
     }
 
-    // --- SETUP MODAL & UPDATED LEAPFROG ENGINE ---
-    let editingSetupIndex = null;
+    // --- SETUP MODAL (WITH OPTIONAL PER-SETUP ATMO) ---
+    let editingItemIndex = null;
     let setupPhotosTemp = [];
 
-    function openSetupModal(isEdit = false, editIdx = null) {
-      editingSetupIndex = isEdit ? editIdx : null;
+    function openSetupModal(isEdit = false, itemIdx = null) {
+      editingItemIndex = isEdit ? itemIdx : null;
       setupPhotosTemp = [];
 
       const job = db.jobs.find(j => j.id === activeJobId);
       const session = job?.sessions.find(s => s.id === activeSessionId);
       if (!session) return;
+
+      const items = getSessionItems(session);
+      const setupsOnly = items.filter(i => i.type !== 'atmo');
 
       let defaultOcc = '';
       let defaultIh = '';
@@ -443,9 +470,11 @@
       let defaultFs = '';
       let defaultFsHt = '';
       let defaultNote = '';
+      let defaultAtmoTemp = '';
+      let defaultAtmoPress = '';
 
-      if (isEdit && editIdx !== null) {
-        const s = session.setups[editIdx];
+      if (isEdit && itemIdx !== null) {
+        const s = items[itemIdx];
         defaultOcc = s.occStation;
         defaultIh = s.instHeight;
         defaultBs = s.bsStation;
@@ -453,22 +482,21 @@
         defaultFs = s.fsStation;
         defaultFsHt = s.fsHeight;
         defaultNote = s.note || '';
+        defaultAtmoTemp = s.atmoTemp || '';
+        defaultAtmoPress = s.atmoPress || '';
         setupPhotosTemp = s.photos ? [...s.photos] : [];
       } else {
-        // --- PRECISE TRAVERSE LEAPFROG LOGIC ---
-        // When moving to next setup:
-        // 1. Next OCC Station = Previous FS Station
-        // 2. Next OCC Instrument Height (ih) = Previous FS Target Height (ht) (e.g., forced centering / tribrach swap)
-        // 3. Next BS Station = Previous OCC Station
-        // 4. Next BS Target Height = Previous Instrument Height (ih) (prism placed onto the tripod/tribrach where the instrument just stood)
-        // 5. Next FS Target Height = Defaults to the Instrument Height (common equal-height practice) or previous FS height
-        if (session.setups.length > 0) {
-          const prev = session.setups[session.setups.length - 1];
+        // LEAPFROG AUTOMATION
+        if (setupsOnly.length > 0) {
+          const prev = setupsOnly[setupsOnly.length - 1];
           defaultOcc = prev.fsStation;
-          defaultIh = prev.fsHeight || '';         // Instrument is now where the foresight target was
+          defaultIh = prev.fsHeight || '';
           defaultBs = prev.occStation;
-          defaultBsHt = prev.instHeight || '';     // Backsight prism is now where the instrument stood
-          defaultFsHt = defaultIh || prev.fsHeight || '1.600'; // Foresight prism defaults to match instrument height
+          defaultBsHt = prev.instHeight || '';
+          defaultFsHt = defaultIh || prev.fsHeight || '1.600';
+          // Carry forward latest atmo values as handy defaults
+          defaultAtmoTemp = prev.atmoTemp || '';
+          defaultAtmoPress = prev.atmoPress || '';
         }
       }
 
@@ -482,14 +510,9 @@
                 <h3 class="text-base font-bold text-white flex items-center gap-2">
                   <i data-lucide="crosshair" class="w-5 h-5 text-emerald-400"></i> ${isEdit ? 'Edit Setup' : 'Traverse Setup'}
                 </h3>
-                <p class="text-[11px] text-slate-400">Auto-leapfrog pre-fills stations & heights</p>
+                <p class="text-[11px] text-slate-400">Auto-leapfrog stations & target heights</p>
               </div>
-              <div class="flex items-center gap-2">
-                <button onclick="openAtmoModal()" class="text-xs bg-sky-950/70 border border-sky-800 text-sky-400 px-2 py-1 rounded flex items-center gap-1">
-                  <i data-lucide="thermometer" class="w-3 h-3"></i> Atmo
-                </button>
-                <button onclick="clearSetupFields()" class="text-xs bg-slate-800 hover:bg-slate-700 text-slate-300 px-2 py-1 rounded">Clear</button>
-              </div>
+              <button onclick="clearSetupFields()" class="text-xs bg-slate-800 hover:bg-slate-700 text-slate-300 px-2 py-1 rounded">Clear</button>
             </div>
 
             <!-- Form Body -->
@@ -551,13 +574,30 @@
                 </div>
               </div>
 
+              <!-- Setup Atmospherics (Optional / Setup-Specific) -->
+              <div class="bg-slate-950/50 p-2.5 rounded-xl border border-slate-800">
+                <div class="text-[11px] font-bold uppercase tracking-wider text-sky-400 mb-1.5 flex items-center gap-1">
+                  <i data-lucide="thermometer" class="w-3.5 h-3.5"></i> Setup Atmospherics (Optional)
+                </div>
+                <div class="grid grid-cols-2 gap-2">
+                  <div>
+                    <label class="block text-[10px] text-slate-400 mb-0.5">Temp (°C)</label>
+                    <input id="input-atmo-temp" type="number" step="0.5" inputmode="decimal" value="${defaultAtmoTemp}" placeholder="e.g. 23.5" class="w-full bg-slate-900 border border-slate-700 focus:border-sky-500 rounded-lg px-2.5 py-1.5 text-white font-mono text-xs outline-none">
+                  </div>
+                  <div>
+                    <label class="block text-[10px] text-slate-400 mb-0.5">Pressure (hPa)</label>
+                    <input id="input-atmo-press" type="number" step="1" inputmode="decimal" value="${defaultAtmoPress}" placeholder="e.g. 1013" class="w-full bg-slate-900 border border-slate-700 focus:border-sky-500 rounded-lg px-2.5 py-1.5 text-white font-mono text-xs outline-none">
+                  </div>
+                </div>
+              </div>
+
               <!-- Notes & Mark Description -->
               <div>
                 <label class="block text-xs font-semibold text-slate-400 mb-1">Setup / Mark Notes</label>
                 <textarea id="input-setup-note" rows="2" placeholder="e.g. PSM nail in asphalt. Backsight to mini-prism on peg." class="w-full bg-slate-950 border border-slate-800 focus:border-emerald-500 rounded-lg px-3 py-2 text-white text-xs outline-none">${escapeHtml(defaultNote)}</textarea>
               </div>
 
-              <!-- Photos Upload & Thumbnail Grid -->
+              <!-- Photos Upload -->
               <div>
                 <div class="flex items-center justify-between mb-1.5">
                   <label class="text-xs font-semibold text-slate-400">Photos (Mark, Setup, Sightline)</label>
@@ -566,9 +606,7 @@
                     <input type="file" accept="image/*" capture="environment" class="hidden" onchange="handlePhotoUpload(this)">
                   </label>
                 </div>
-                <div id="photos-preview-container" class="flex items-center gap-2 overflow-x-auto py-1">
-                  <!-- Rendered via renderPhotoPreviews() -->
-                </div>
+                <div id="photos-preview-container" class="flex items-center gap-2 overflow-x-auto py-1"></div>
               </div>
             </div>
 
@@ -592,7 +630,6 @@
     }
 
     function syncFsHeightToIh() {
-      // Convenience helper: if FS height is blank, automatically suggest matching the instrument height (ih)
       const ih = document.getElementById('input-ih')?.value;
       const fsHt = document.getElementById('input-fs-ht');
       if (fsHt && !fsHt.value && ih) {
@@ -683,6 +720,8 @@
       const fs = document.getElementById('input-fs').value.trim();
       const fsHt = document.getElementById('input-fs-ht').value.trim();
       const note = document.getElementById('input-setup-note').value.trim();
+      const atmoTemp = document.getElementById('input-atmo-temp')?.value.trim() || '';
+      const atmoPress = document.getElementById('input-atmo-press')?.value.trim() || '';
 
       if (!occ || !ih || !bs || !fs) {
         alert('Please fill in OCC Station, Instrument Height, BS Station, and FS Station.');
@@ -693,7 +732,10 @@
       const session = job?.sessions.find(s => s.id === activeSessionId);
       if (!session) return;
 
+      const items = getSessionItems(session);
+
       const record = {
+        type: 'setup',
         occStation: occ,
         instHeight: ih,
         bsStation: bs,
@@ -701,14 +743,16 @@
         fsStation: fs,
         fsHeight: fsHt || '0.000',
         note: note,
+        atmoTemp: atmoTemp,
+        atmoPress: atmoPress,
         photos: [...setupPhotosTemp],
         timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
       };
 
-      if (editingSetupIndex !== null) {
-        session.setups[editingSetupIndex] = record;
+      if (editingItemIndex !== null) {
+        items[editingItemIndex] = record;
       } else {
-        session.setups.push(record);
+        items.push(record);
       }
 
       saveDB();
@@ -726,47 +770,42 @@
       openSetupModal(true, idx);
     }
 
-    function deleteSetup(idx) {
-      if (!confirm('Delete setup #' + (idx + 1) + '?')) return;
+    function deleteItem(idx) {
+      if (!confirm('Delete this record entry?')) return;
       const job = db.jobs.find(j => j.id === activeJobId);
       const session = job?.sessions.find(s => s.id === activeSessionId);
       if (!session) return;
-      session.setups.splice(idx, 1);
+      const items = getSessionItems(session);
+      items.splice(idx, 1);
       saveDB();
       renderApp();
     }
 
-    // --- ATMOSPHERICS LOG (Observed Temperature & Pressure) ---
-    function openAtmoModal() {
-      const job = db.jobs.find(j => j.id === activeJobId);
-      const session = job?.sessions.find(s => s.id === activeSessionId);
-      if (!session) return;
-
-      const atmo = session.atmospherics || { temp: '', press: '' };
-
+    // --- INTERLEAVED ATMOSPHERICS MODAL (INSERT BETWEEN LEGS) ---
+    function openInterleavedAtmoModal() {
       const modal = document.getElementById('modal-container');
       modal.innerHTML = `
         <div class="fixed inset-0 bg-black/80 backdrop-blur-xs flex items-center justify-center p-4 z-50">
           <div class="bg-slate-900 border border-slate-800 rounded-2xl w-full max-w-sm p-5 shadow-2xl">
             <h3 class="text-base font-bold text-white mb-2 flex items-center gap-2">
-              <i data-lucide="cloud-sun" class="w-5 h-5 text-sky-400"></i> Field Atmospherics
+              <i data-lucide="cloud-sun" class="w-5 h-5 text-sky-400"></i> Insert Atmospheric Check
             </h3>
-            <p class="text-xs text-slate-400 mb-4">Record temperature and barometric pressure between legs for field notes compliance.</p>
+            <p class="text-xs text-slate-400 mb-4">Inserts a verified temperature and pressure entry between legs into the field book timeline.</p>
 
             <div class="space-y-3">
               <div>
                 <label class="block text-xs font-semibold text-slate-400 mb-1">Temperature (°C)</label>
-                <input id="atmo-temp" type="number" step="0.5" inputmode="decimal" value="${atmo.temp || ''}" placeholder="e.g. 23.5" class="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-white font-mono font-bold outline-none">
+                <input id="atmo-check-temp" type="number" step="0.5" inputmode="decimal" placeholder="e.g. 24.0" class="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-white font-mono font-bold outline-none">
               </div>
               <div>
                 <label class="block text-xs font-semibold text-slate-400 mb-1">Atmospheric Pressure (hPa / mbar)</label>
-                <input id="atmo-press" type="number" step="1" inputmode="decimal" value="${atmo.press || ''}" placeholder="e.g. 1013" class="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-white font-mono font-bold outline-none">
+                <input id="atmo-check-press" type="number" step="1" inputmode="decimal" placeholder="e.g. 1014" class="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-white font-mono font-bold outline-none">
               </div>
             </div>
 
             <div class="flex gap-2 justify-end mt-5">
               <button onclick="closeModal()" class="px-4 py-2 text-slate-400 hover:text-white text-xs font-semibold">Cancel</button>
-              <button onclick="saveAtmospherics()" class="px-4 py-2 bg-sky-600 hover:bg-sky-500 text-white rounded-lg text-xs font-bold shadow">Save Atmospherics</button>
+              <button onclick="saveInterleavedAtmo()" class="px-4 py-2 bg-sky-600 hover:bg-sky-500 text-white rounded-lg text-xs font-bold shadow">Insert Record</button>
             </div>
           </div>
         </div>
@@ -774,15 +813,27 @@
       lucide.createIcons();
     }
 
-    function saveAtmospherics() {
-      const temp = document.getElementById('atmo-temp').value.trim();
-      const press = document.getElementById('atmo-press').value.trim();
+    function saveInterleavedAtmo() {
+      const temp = document.getElementById('atmo-check-temp').value.trim();
+      const press = document.getElementById('atmo-check-press').value.trim();
+
+      if (!temp && !press) {
+        alert('Please enter temperature or pressure.');
+        return;
+      }
 
       const job = db.jobs.find(j => j.id === activeJobId);
       const session = job?.sessions.find(s => s.id === activeSessionId);
       if (!session) return;
 
-      session.atmospherics = { temp, press };
+      const items = getSessionItems(session);
+      items.push({
+        type: 'atmo',
+        temp: temp,
+        press: press,
+        time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+      });
+
       saveDB();
       closeModal();
       renderApp();
@@ -794,7 +845,8 @@
       const session = job?.sessions.find(s => s.id === activeSessionId);
       if (!job || !session) return;
 
-      if (session.setups.length === 0) {
+      const items = getSessionItems(session);
+      if (items.length === 0) {
         alert('Please add at least one traverse setup before exporting.');
         return;
       }
@@ -803,7 +855,7 @@
       const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
 
       // Header Banner
-      doc.setFillColor(15, 23, 42); // slate-900
+      doc.setFillColor(15, 23, 42);
       doc.rect(0, 0, 210, 32, 'F');
 
       doc.setFont('helvetica', 'bold');
@@ -813,7 +865,7 @@
 
       doc.setFont('helvetica', 'normal');
       doc.setFontSize(9);
-      doc.setTextColor(148, 163, 184); // slate-400
+      doc.setTextColor(148, 163, 184);
       doc.text(`Generated: ${new Date().toLocaleString()}`, 14, 22);
       if (db.settings.company) doc.text(db.settings.company, 14, 27);
 
@@ -830,23 +882,36 @@
       doc.text(`Date: ${session.date}`, 130, 40);
       doc.setFont('helvetica', 'normal');
       doc.text(`Surveyor: ${db.settings.surveyorName || 'Not Set'}`, 130, 46);
-      
-      const atmoText = (session.atmospherics?.temp && session.atmospherics?.press) 
-        ? `${session.atmospherics.temp}°C / ${session.atmospherics.press} hPa`
-        : (session.atmospherics?.temp ? `${session.atmospherics.temp}°C` : 'N/A');
-      doc.text(`Atmo: ${atmoText}`, 130, 52);
 
-      // Table Data
-      const tableRows = session.setups.map((st, i) => [
-        `#${i + 1}`,
-        st.occStation,
-        parseFloat(st.instHeight).toFixed(3),
-        st.bsStation,
-        parseFloat(st.bsHeight).toFixed(3),
-        st.fsStation,
-        parseFloat(st.fsHeight).toFixed(3),
-        st.note || '-'
-      ]);
+      // Build Table Data with Interleaved Atmospheric Spans
+      let setupCounter = 0;
+      const tableRows = [];
+
+      items.forEach(item => {
+        if (item.type === 'atmo') {
+          // Span across columns for distinct field book record keeping
+          tableRows.push([
+            { content: `--- ATMOSPHERIC CHECK: ${item.temp ? item.temp + '°C' : ''} ${item.press ? item.press + ' hPa' : ''} (Logged: ${item.time || ''}) ---`, colSpan: 8, styles: { halign: 'center', fontStyle: 'bold', fillColor: [240, 249, 255], textColor: [3, 105, 161] } }
+          ]);
+        } else {
+          setupCounter++;
+          let noteFull = item.note || '';
+          if (item.atmoTemp || item.atmoPress) {
+            const atmoStr = `[Atmo: ${item.atmoTemp ? item.atmoTemp + '°C' : ''}${item.atmoPress ? ' ' + item.atmoPress + 'hPa' : ''}]`;
+            noteFull = noteFull ? `${atmoStr} ${noteFull}` : atmoStr;
+          }
+          tableRows.push([
+            `#${setupCounter}`,
+            item.occStation,
+            parseFloat(item.instHeight).toFixed(3),
+            item.bsStation,
+            parseFloat(item.bsHeight).toFixed(3),
+            item.fsStation,
+            parseFloat(item.fsHeight).toFixed(3),
+            noteFull || '-'
+          ]);
+        }
+      });
 
       doc.autoTable({
         startY: 58,
@@ -869,7 +934,7 @@
 
       // Photos Section
       let photoCount = 0;
-      session.setups.forEach(s => photoCount += (s.photos ? s.photos.length : 0));
+      items.forEach(s => photoCount += (s.photos ? s.photos.length : 0));
 
       if (photoCount > 0) {
         doc.addPage();
@@ -881,41 +946,43 @@
         doc.text('FIELD MARK & SETUP PHOTOGRAPHS', 14, 11);
 
         let currentY = 24;
-        session.setups.forEach((st, idx) => {
-          if (st.photos && st.photos.length > 0) {
-            doc.setTextColor(15, 23, 42);
-            doc.setFont('helvetica', 'bold');
-            doc.setFontSize(10);
-            doc.text(`Setup #${idx + 1} (OCC: ${st.occStation} | BS: ${st.bsStation} | FS: ${st.fsStation})`, 14, currentY);
-            currentY += 4;
+        let photoSetupCounter = 0;
+        items.forEach((item) => {
+          if (item.type !== 'atmo') {
+            photoSetupCounter++;
+            if (item.photos && item.photos.length > 0) {
+              doc.setTextColor(15, 23, 42);
+              doc.setFont('helvetica', 'bold');
+              doc.setFontSize(10);
+              doc.text(`Setup #${photoSetupCounter} (OCC: ${item.occStation} | BS: ${item.bsStation} | FS: ${item.fsStation})`, 14, currentY);
+              currentY += 4;
 
-            let currentX = 14;
-            st.photos.forEach(imgUri => {
-              if (currentY + 50 > 280) {
-                doc.addPage();
-                currentY = 20;
-              }
-              try {
-                doc.addImage(imgUri, 'JPEG', currentX, currentY, 50, 40);
-                currentX += 54;
-                if (currentX > 160) {
-                  currentX = 14;
-                  currentY += 44;
+              let currentX = 14;
+              item.photos.forEach(imgUri => {
+                if (currentY + 50 > 280) {
+                  doc.addPage();
+                  currentY = 20;
                 }
-              } catch (e) {
-                console.warn('Could not embed photo', e);
-              }
-            });
-            currentY += 48;
+                try {
+                  doc.addImage(imgUri, 'JPEG', currentX, currentY, 50, 40);
+                  currentX += 54;
+                  if (currentX > 160) {
+                    currentX = 14;
+                    currentY += 44;
+                  }
+                } catch (e) {
+                  console.warn('Could not embed photo', e);
+                }
+              });
+              currentY += 48;
+            }
           }
         });
       }
 
-      // Save PDF file
       const fileName = `Traverse_${job.jobNo.replace(/[^a-zA-Z0-9_-]/g, '_')}_${session.date}.pdf`;
       doc.save(fileName);
 
-      // Open Email Client with Prefilled details
       const targetEmail = db.settings.defaultEmail || '';
       const subject = encodeURIComponent(`Traverse Field Notes - ${job.jobNo} (${job.jobName}) - ${session.date}`);
       const body = encodeURIComponent(
@@ -926,11 +993,9 @@ Please find attached the traverse field book notes for ${job.jobNo} (${job.jobNa
 ` +
         `Date: ${session.date}
 ` +
-        `Total Setups: ${session.setups.length}
+        `Total Setups: ${setupCounter}
 ` +
         `Surveyor: ${db.settings.surveyorName || 'Not specified'}
-` +
-        `Atmospherics: ${atmoText}
 
 ` +
         `Note: The field book PDF (${fileName}) has been downloaded to your device downloads folder. Please attach it to this email.
@@ -956,7 +1021,7 @@ ${db.settings.surveyorName || 'Survey Field Crew'}`
             <div class="space-y-3">
               <div>
                 <label class="block text-xs font-semibold text-slate-400 mb-1">Recipient Email (Field Notes PDF)</label>
-                <input id="set-email" type="email" value="${escapeHtml(db.settings.defaultEmail || '')}" placeholder="george@blossomlawyers.com.au" class="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-white outline-none">
+                <input id="set-email" type="email" value="${escapeHtml(db.settings.defaultEmail || '')}" placeholder="office@surveyfirm.com.au" class="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-white outline-none">
               </div>
               <div>
                 <label class="block text-xs font-semibold text-slate-400 mb-1">Surveyor Name</label>
@@ -964,7 +1029,7 @@ ${db.settings.surveyorName || 'Survey Field Crew'}`
               </div>
               <div>
                 <label class="block text-xs font-semibold text-slate-400 mb-1">Company / Organization</label>
-                <input id="set-company" type="text" value="${escapeHtml(db.settings.company || '')}" placeholder="City of Gold Coast" class="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-white outline-none">
+                <input id="set-company" type="text" value="${escapeHtml(db.settings.company || '')}" placeholder="Survey Department" class="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-white outline-none">
               </div>
             </div>
 
